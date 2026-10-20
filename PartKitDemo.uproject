@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.6",
+	"Category": "",
+	"Description": "Demo project for the PartKit plugin.",
+	"Modules": [
+		{
+			"Name": "PartKitDemo",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "PartKit",
+			"Enabled": true
+		}
+	]
+}
