@@ -1,0 +1,13 @@
+# Text is stored as LF in the repository and checked out as CRLF, which is what
+# Visual Studio and the engine's own generated files (Config/*.ini) already use.
+# Pinning it here means every clone behaves the same regardless of the local
+# core.autocrlf setting.
+* text=auto eol=crlf
+
+# Unreal assets are binary. Git must never touch their bytes.
+*.uasset binary
+*.umap binary
+*.png binary
+*.jpg binary
+*.gif binary
+*.mp4 binary

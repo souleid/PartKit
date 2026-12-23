@@ -44,26 +44,66 @@ namespace
 		uint32 MaxInfluences = 0;
 	};
 
-	/** Heaviest-weighted bone of a vertex, as a mesh bone index. Ties go to the first found. */
-	int32 DominantBone(const FSource& Source, const FSkelMeshRenderSection& Section, uint32 Vertex)
+	/** Per-group weight totals for one vertex. Groups are parts, so a handful; the last slot is "nobody". */
+	using FGroupTotals = TArray<uint32, TInlineAllocator<16>>;
+
+	/**
+	 * The group a vertex belongs to: total weight per group, largest wins, ties to the lower
+	 * index. Bones mapped to no group pool into a "nobody" slot that can win as well, so a
+	 * vertex hanging mostly off unclaimed bones stays unclaimed rather than going to whichever
+	 * claimed bone happens to touch it.
+	 */
+	int32 OwningGroup(
+		const FSource& Source,
+		const FSkelMeshRenderSection& Section,
+		uint32 Vertex,
+		const TArray<int32>& BoneToGroup,
+		FGroupTotals& Totals)
 	{
-		int32 Best = INDEX_NONE;
-		uint16 BestWeight = 0;
+		const int32 Nobody = Totals.Num() - 1;
+		for (uint32& Total : Totals)
+		{
+			Total = 0;
+		}
 
 		for (uint32 Influence = 0; Influence < Source.MaxInfluences; ++Influence)
 		{
 			const uint16 Weight = Source.Weights->GetBoneWeight(Vertex, Influence);
-			if (Weight > BestWeight)
+			if (Weight == 0)
 			{
-				const uint32 LocalBone = Source.Weights->GetBoneIndex(Vertex, Influence);
-				if (Section.BoneMap.IsValidIndex(LocalBone))
-				{
-					Best = Section.BoneMap[LocalBone];
-					BestWeight = Weight;
-				}
+				continue;
+			}
+
+			// Each section maps its own small bone palette, so read through the section.
+			const uint32 LocalBone = Source.Weights->GetBoneIndex(Vertex, Influence);
+			if (!Section.BoneMap.IsValidIndex(LocalBone))
+			{
+				continue;
+			}
+
+			const int32 MeshBone = Section.BoneMap[LocalBone];
+			const int32 Group = BoneToGroup.IsValidIndex(MeshBone) ? BoneToGroup[MeshBone] : INDEX_NONE;
+			Totals[(Group >= 0 && Group < Nobody) ? Group : Nobody] += Weight;
+		}
+
+		int32 Best = INDEX_NONE;
+		uint32 BestTotal = 0;
+		for (int32 Group = 0; Group < Totals.Num(); ++Group)
+		{
+			if (Totals[Group] > BestTotal)
+			{
+				BestTotal = Totals[Group];
+				Best = Group;
 			}
 		}
-		return Best;
+
+		return (Best == Nobody) ? INDEX_NONE : Best;
+	}
+
+	/** Whether the LOD's skin weights are on the CPU to be read at all. */
+	bool HasCPUSkinWeights(const FSkinWeightVertexBuffer* Weights)
+	{
+		return Weights && Weights->GetDataVertexBuffer()->GetWeightData() != nullptr;
 	}
 
 	/**
@@ -139,20 +179,29 @@ namespace
 	}
 }
 
+int32 GetDrawnLOD(const USkeletalMeshComponent* Mesh)
+{
+	const FSkeletalMeshRenderData* RenderData = Mesh ? Mesh->GetSkeletalMeshRenderData() : nullptr;
+	if (!RenderData || RenderData->LODRenderData.IsEmpty())
+	{
+		return INDEX_NONE;
+	}
+	return FMath::Clamp(Mesh->GetPredictedLODLevel(), 0, RenderData->LODRenderData.Num() - 1);
+}
+
 UProceduralMeshComponent* SpawnDetachedPiece(
 	USkeletalMeshComponent* Mesh,
-	const TArray<bool>& BoneInPiece,
+	int32 LODIndex,
+	const TArray<bool>& VertexInPiece,
 	const FDetachParams& Params)
 {
 	UWorld* World = Mesh ? Mesh->GetWorld() : nullptr;
 	FSkeletalMeshRenderData* RenderData = Mesh ? Mesh->GetSkeletalMeshRenderData() : nullptr;
-	if (!World || !RenderData || RenderData->LODRenderData.IsEmpty())
+	if (!World || !RenderData || !RenderData->LODRenderData.IsValidIndex(LODIndex))
 	{
 		return nullptr;
 	}
 
-	// Cut from the LOD being drawn, so the piece is exactly what was on screen.
-	const int32 LODIndex = FMath::Clamp(Mesh->GetPredictedLODLevel(), 0, RenderData->LODRenderData.Num() - 1);
 	const FSkeletalMeshLODRenderData& LOD = RenderData->LODRenderData[LODIndex];
 
 	FSource Source;
@@ -164,8 +213,7 @@ UProceduralMeshComponent* SpawnDetachedPiece(
 	// All of this exists on the CPU only if the mesh keeps it there. In the editor it always
 	// does; a cooked build drops it unless the mesh LOD has Allow CPU Access. Without it there
 	// is nothing to cut, and the caller falls back to hiding the part.
-	if (!Source.Weights
-		|| !Source.Weights->GetDataVertexBuffer()->GetWeightData()
+	if (!HasCPUSkinWeights(Source.Weights)
 		|| !Source.Indices
 		|| Source.Indices->Num() == 0
 		|| !Source.Positions->GetVertexData()
@@ -181,9 +229,9 @@ UProceduralMeshComponent* SpawnDetachedPiece(
 	// the bones, which would collapse them to a point.
 	Mesh->CacheRefToLocalMatrices(Source.RefToLocal);
 
-	auto IsOwned = [&BoneInPiece](int32 MeshBone)
+	auto IsOwned = [&VertexInPiece](uint32 Vertex)
 	{
-		return BoneInPiece.IsValidIndex(MeshBone) && BoneInPiece[MeshBone];
+		return VertexInPiece.IsValidIndex(Vertex) && VertexInPiece[Vertex];
 	};
 
 	TArray<FPieceSection> Sections;
@@ -212,7 +260,7 @@ UProceduralMeshComponent* SpawnDetachedPiece(
 			int32 OwnedCorners = 0;
 			for (const uint32 Corner : Corners)
 			{
-				OwnedCorners += IsOwned(DominantBone(Source, Section, Corner)) ? 1 : 0;
+				OwnedCorners += IsOwned(Corner) ? 1 : 0;
 			}
 			if (OwnedCorners < 2)
 			{
@@ -344,12 +392,17 @@ UProceduralMeshComponent* SpawnDetachedPiece(
 	return Piece;
 }
 
-TArray<int32> GetVertexOwners(const USkeletalMeshComponent* Mesh, int32 LODIndex)
+TArray<int32> GetVertexOwners(
+	const USkeletalMeshComponent* Mesh,
+	int32 LODIndex,
+	const TArray<int32>& BoneToGroup,
+	int32 NumGroups,
+	FOwnerStats* OutStats)
 {
 	TArray<int32> Owners;
 
 	FSkeletalMeshRenderData* RenderData = Mesh ? Mesh->GetSkeletalMeshRenderData() : nullptr;
-	if (!RenderData || !RenderData->LODRenderData.IsValidIndex(LODIndex))
+	if (!RenderData || !RenderData->LODRenderData.IsValidIndex(LODIndex) || NumGroups <= 0)
 	{
 		return Owners;
 	}
@@ -358,24 +411,89 @@ TArray<int32> GetVertexOwners(const USkeletalMeshComponent* Mesh, int32 LODIndex
 
 	FSource Source;
 	Source.Weights = Mesh->GetSkinWeightBuffer(LODIndex);
-	if (!Source.Weights || !Source.Weights->GetDataVertexBuffer()->GetWeightData())
+	Source.Indices = LOD.MultiSizeIndexContainer.GetIndexBuffer();
+	if (!HasCPUSkinWeights(Source.Weights) || !Source.Indices || Source.Indices->Num() == 0)
 	{
 		return Owners;
 	}
 	Source.MaxInfluences = Source.Weights->GetMaxBoneInfluences();
 
-	Owners.Init(INDEX_NONE, LOD.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices());
+	const int32 NumVertices = LOD.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices();
 
-	for (const FSkelMeshRenderSection& Section : LOD.RenderSections)
+	// Which section draws each vertex - read from the index buffer, not from the vertex range a
+	// section declares. A vertex's skin weights are indices into the bone palette of the section
+	// that draws it, so that section is the only one that can translate them into real bones.
+	// Read through any other palette, the same numbers name entirely different bones.
+	TArray<int32> SectionOf;
+	SectionOf.Init(INDEX_NONE, NumVertices);
+
+	for (int32 SectionIndex = 0; SectionIndex < LOD.RenderSections.Num(); ++SectionIndex)
 	{
-		// Each section maps its own small bone palette, so a vertex has to be read through
-		// the section it belongs to.
-		const uint32 End = Section.BaseVertexIndex + Section.NumVertices;
-		for (uint32 Vertex = Section.BaseVertexIndex; Vertex < End; ++Vertex)
+		const FSkelMeshRenderSection& Section = LOD.RenderSections[SectionIndex];
+		const uint32 End = Section.BaseIndex + Section.NumTriangles * 3;
+
+		for (uint32 Index = Section.BaseIndex; Index < End; ++Index)
 		{
-			if (Owners.IsValidIndex(Vertex))
+			const uint32 Vertex = Source.Indices->Get(Index);
+			if (SectionOf.IsValidIndex(Vertex) && SectionOf[Vertex] == INDEX_NONE)
 			{
-				Owners[Vertex] = DominantBone(Source, Section, Vertex);
+				SectionOf[Vertex] = SectionIndex;
+			}
+		}
+	}
+
+	if (OutStats)
+	{
+		*OutStats = FOwnerStats();
+		OutStats->Vertices = NumVertices;
+		OutStats->VerticesPerGroup.SetNumZeroed(NumGroups);
+		OutStats->BoneWeightPerGroup.SetNum(NumGroups);
+
+		for (int32 SectionIndex = 0; SectionIndex < LOD.RenderSections.Num(); ++SectionIndex)
+		{
+			const FSkelMeshRenderSection& Section = LOD.RenderSections[SectionIndex];
+			const uint32 End = Section.BaseVertexIndex + Section.NumVertices;
+
+			for (uint32 Vertex = Section.BaseVertexIndex; Vertex < End; ++Vertex)
+			{
+				if (SectionOf.IsValidIndex(Vertex) && SectionOf[Vertex] != INDEX_NONE && SectionOf[Vertex] != SectionIndex)
+				{
+					++OutStats->SectionRangeMismatches;
+				}
+			}
+		}
+	}
+
+	Owners.Init(INDEX_NONE, NumVertices);
+
+	// One slot per group plus "nobody", reused for every vertex.
+	FGroupTotals Totals;
+	Totals.SetNumZeroed(NumGroups + 1);
+
+	for (int32 Vertex = 0; Vertex < NumVertices; ++Vertex)
+	{
+		// Never drawn, so never seen: nothing to own.
+		if (SectionOf[Vertex] == INDEX_NONE)
+		{
+			continue;
+		}
+
+		const FSkelMeshRenderSection& Section = LOD.RenderSections[SectionOf[Vertex]];
+		const int32 Owner = OwningGroup(Source, Section, Vertex, BoneToGroup, Totals);
+		Owners[Vertex] = Owner;
+
+		if (OutStats && Owner >= 0 && Owner < NumGroups)
+		{
+			++OutStats->VerticesPerGroup[Owner];
+
+			for (uint32 Influence = 0; Influence < Source.MaxInfluences; ++Influence)
+			{
+				const uint16 Weight = Source.Weights->GetBoneWeight(Vertex, Influence);
+				const uint32 LocalBone = Source.Weights->GetBoneIndex(Vertex, Influence);
+				if (Weight > 0 && Section.BoneMap.IsValidIndex(LocalBone))
+				{
+					OutStats->BoneWeightPerGroup[Owner].FindOrAdd(Section.BoneMap[LocalBone]) += Weight;
+				}
 			}
 		}
 	}

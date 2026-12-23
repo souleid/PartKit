@@ -47,6 +47,7 @@ void UPartDamageComponent::BeginPlay()
 	Reactions.Reset();
 	Reactions.SetNum(ReactionBufferSize);
 
+	BuildVertexOwners();
 	SetupHitFlash();
 
 	if (Owner->HasAuthority())
@@ -321,33 +322,31 @@ void UPartDamageComponent::ApplyBreakVisuals(int32 PartIndex, const FVector& Hit
 
 bool UPartDamageComponent::DetachPart(int32 PartIndex, const TArray<bool>& AlreadyGone, const FVector& HitDirection)
 {
-	const USkinnedAsset* Asset = Mesh ? Mesh->GetSkinnedAsset() : nullptr;
-	if (!Asset || !PartRootBone.IsValidIndex(PartIndex) || PartRootBone[PartIndex] == INDEX_NONE)
+	const int32 LODIndex = PartKit::GetDrawnLOD(Mesh);
+	if (!VertexOwnerByLOD.IsValidIndex(LODIndex) || VertexOwnerByLOD[LODIndex].IsEmpty())
 	{
 		return false;
 	}
 
-	const FReferenceSkeleton& RefSkeleton = Asset->GetRefSkeleton();
-	const int32 NumBones = RefSkeleton.GetNum();
-	const int32 Root = PartRootBone[PartIndex];
-
-	// The part's whole subtree, minus anything owned by a part that already came off. Parents
-	// precede children in the reference skeleton, so one pass forward from the root settles it.
-	TArray<bool> InSubtree;
-	TArray<bool> BoneInPiece;
-	InSubtree.Init(false, NumBones);
-	BoneInPiece.Init(false, NumBones);
-
-	for (int32 Bone = Root; Bone < NumBones; ++Bone)
+	// The part takes everything nested inside it, except what has already come off - those
+	// bones are hidden, collapsed to a point, and would only add a fan of degenerate triangles.
+	const int32 NumParts = PartMap->Parts.Num();
+	TArray<bool> PartInPiece;
+	PartInPiece.Init(false, NumParts);
+	for (int32 Index = 0; Index < NumParts; ++Index)
 	{
-		const int32 Parent = RefSkeleton.GetParentIndex(Bone);
-		InSubtree[Bone] = (Bone == Root) || (Parent != INDEX_NONE && InSubtree[Parent]);
+		const bool bGone = AlreadyGone.IsValidIndex(Index) && AlreadyGone[Index];
+		PartInPiece[Index] = (Index == PartIndex || IsNestedIn(Index, PartIndex)) && !bGone;
+	}
 
-		if (InSubtree[Bone])
-		{
-			const int32 OwningPart = BonePart.IsValidIndex(Bone) ? BonePart[Bone] : INDEX_NONE;
-			BoneInPiece[Bone] = !(AlreadyGone.IsValidIndex(OwningPart) && AlreadyGone[OwningPart]);
-		}
+	// Cut by the same table the hit flash was coloured from, so what came off is exactly what
+	// was lighting up a moment ago.
+	const TArray<int32>& Owners = VertexOwnerByLOD[LODIndex];
+	TArray<bool> VertexInPiece;
+	VertexInPiece.Init(false, Owners.Num());
+	for (int32 Vertex = 0; Vertex < Owners.Num(); ++Vertex)
+	{
+		VertexInPiece[Vertex] = PartInPiece.IsValidIndex(Owners[Vertex]) && PartInPiece[Owners[Vertex]];
 	}
 
 	// Away along the shot that broke it, with some lift so it clears the floor before landing.
@@ -365,7 +364,90 @@ bool UPartDamageComponent::DetachPart(int32 PartIndex, const TArray<bool>& Alrea
 	Params.AngularVelocityDegrees = FMath::VRand() * 180.f;
 	Params.LifeSpan = DetachedPieceLifeSpan;
 
-	return PartKit::SpawnDetachedPiece(Mesh, BoneInPiece, Params) != nullptr;
+	return PartKit::SpawnDetachedPiece(Mesh, LODIndex, VertexInPiece, Params) != nullptr;
+}
+
+void UPartDamageComponent::LogPartMap(const PartKit::FOwnerStats& Stats) const
+{
+	const USkinnedAsset* Asset = Mesh ? Mesh->GetSkinnedAsset() : nullptr;
+	if (!Asset || !PartMap)
+	{
+		return;
+	}
+
+	const FReferenceSkeleton& RefSkeleton = Asset->GetRefSkeleton();
+
+	UE_LOG(LogPartKit, Display,
+		TEXT("Part map for '%s', LOD 0: %d vertices, %d of them drawn by a different section than the vertex range that holds them."),
+		*Asset->GetName(), Stats.Vertices, Stats.SectionRangeMismatches);
+
+	for (int32 PartIndex = 0; PartIndex < PartMap->Parts.Num() && PartIndex < Stats.VerticesPerGroup.Num(); ++PartIndex)
+	{
+		TArray<TPair<int32, uint64>> Bones;
+		uint64 Total = 0;
+		for (const TPair<int32, uint64>& Entry : Stats.BoneWeightPerGroup[PartIndex])
+		{
+			Bones.Add(Entry);
+			Total += Entry.Value;
+		}
+		Bones.Sort([](const TPair<int32, uint64>& A, const TPair<int32, uint64>& B) { return A.Value > B.Value; });
+
+		// The bones that actually carry this part's surface. A bone here that is nowhere near the
+		// part's root is the first thing to look at.
+		FString Top;
+		for (int32 Index = 0; Index < Bones.Num() && Index < 5; ++Index)
+		{
+			const FName BoneName = RefSkeleton.IsValidIndex(Bones[Index].Key) ? RefSkeleton.GetBoneName(Bones[Index].Key) : NAME_None;
+			const double Share = Total > 0 ? 100.0 * static_cast<double>(Bones[Index].Value) / static_cast<double>(Total) : 0.0;
+			Top += FString::Printf(TEXT("%s%s %.0f%%"), Index > 0 ? TEXT(", ") : TEXT(""), *BoneName.ToString(), Share);
+		}
+
+		UE_LOG(LogPartKit, Display, TEXT("  %-12s %6d vertices   %s"),
+			*PartMap->Parts[PartIndex].PartName.ToString(), Stats.VerticesPerGroup[PartIndex], *Top);
+	}
+}
+
+void UPartDamageComponent::BuildVertexOwners()
+{
+	VertexOwnerByLOD.Reset();
+
+	FSkeletalMeshRenderData* RenderData = Mesh ? Mesh->GetSkeletalMeshRenderData() : nullptr;
+	if (!RenderData || !PartMap || BonePart.IsEmpty())
+	{
+		return;
+	}
+
+	// Every bone mapped to the part its weight counts toward, fallback included - so a vertex
+	// hanging mostly off the pelvis is weighed as the core rather than as nobody's.
+	TArray<int32> BoneToPart;
+	BoneToPart.SetNum(BonePart.Num());
+	for (int32 Bone = 0; Bone < BonePart.Num(); ++Bone)
+	{
+		BoneToPart[Bone] = ResolvePartIndex(Bone);
+	}
+
+	VertexOwnerByLOD.SetNum(RenderData->LODRenderData.Num());
+	for (int32 LODIndex = 0; LODIndex < VertexOwnerByLOD.Num(); ++LODIndex)
+	{
+		PartKit::FOwnerStats Stats;
+		const bool bLogThisLOD = bLogPartMap && LODIndex == 0;
+
+		VertexOwnerByLOD[LODIndex] = PartKit::GetVertexOwners(
+			Mesh, LODIndex, BoneToPart, PartMap->Parts.Num(), bLogThisLOD ? &Stats : nullptr);
+
+		if (bLogThisLOD && !VertexOwnerByLOD[LODIndex].IsEmpty())
+		{
+			LogPartMap(Stats);
+		}
+
+		if (VertexOwnerByLOD[LODIndex].IsEmpty())
+		{
+			UE_LOG(LogPartKit, Warning,
+				TEXT("'%s' LOD %d has no CPU copy of its skin weights (enable Allow CPU Access for cooked builds). ")
+				TEXT("Parts on that LOD will not flash, and Detach will fall back to hiding bones."),
+				*GetNameSafe(Mesh->GetSkinnedAsset()), LODIndex);
+		}
+	}
 }
 
 void UPartDamageComponent::OnRep_PartStates()
@@ -410,29 +492,20 @@ void UPartDamageComponent::MulticastReaction_Implementation(int32 BoneIndex, FVe
 
 void UPartDamageComponent::SetupHitFlash()
 {
-	if (!HitFlashMaterial || !Mesh || !PartMap || BonePart.IsEmpty())
-	{
-		return;
-	}
-
-	FSkeletalMeshRenderData* RenderData = Mesh->GetSkeletalMeshRenderData();
-	if (!RenderData)
+	if (!HitFlashMaterial || !Mesh || !PartMap || VertexOwnerByLOD.IsEmpty())
 	{
 		return;
 	}
 
 	// Write each vertex's part into its vertex colour, once. From then on a hit only ever has
 	// to say which part it was - never which vertices - and the overlay works out the rest
-	// per pixel. Ownership comes from the same rule a detached piece is cut by, so the region
-	// that flashed is exactly the region that comes off.
-	for (int32 LODIndex = 0; LODIndex < RenderData->LODRenderData.Num(); ++LODIndex)
+	// per pixel. The owners are the same table Detach cuts from, so the region that flashed is
+	// exactly the region that comes off.
+	for (int32 LODIndex = 0; LODIndex < VertexOwnerByLOD.Num(); ++LODIndex)
 	{
-		const TArray<int32> Owners = PartKit::GetVertexOwners(Mesh, LODIndex);
+		const TArray<int32>& Owners = VertexOwnerByLOD[LODIndex];
 		if (Owners.IsEmpty())
 		{
-			UE_LOG(LogPartKit, Warning,
-				TEXT("Hit flash needs CPU-side skin weights on '%s' LOD %d (Allow CPU Access, for cooked builds). That LOD will not flash."),
-				*GetNameSafe(Mesh->GetSkinnedAsset()), LODIndex);
 			continue;
 		}
 
@@ -441,8 +514,8 @@ void UPartDamageComponent::SetupHitFlash()
 
 		for (int32 Vertex = 0; Vertex < Owners.Num(); ++Vertex)
 		{
-			const int32 PartIndex = ResolvePartIndex(Owners[Vertex]);
-			if (PartIndex == INDEX_NONE || PartIndex >= 254)
+			const int32 PartIndex = Owners[Vertex];
+			if (!PartMap->Parts.IsValidIndex(PartIndex) || PartIndex >= 254)
 			{
 				continue;
 			}

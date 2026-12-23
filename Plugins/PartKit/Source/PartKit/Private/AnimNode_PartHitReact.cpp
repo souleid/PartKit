@@ -5,6 +5,7 @@
 #include "Engine/SkinnedAsset.h"
 #include "GameFramework/Actor.h"
 #include "PartDamageComponent.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 namespace
 {
@@ -35,6 +36,9 @@ void FAnimNode_PartHitReact::CacheBones_AnyThread(const FAnimationCacheBonesCont
 
 void FAnimNode_PartHitReact::PreUpdate(const UAnimInstance* InAnimInstance)
 {
+	// Should show up on the game thread lane only.
+	TRACE_CPUPROFILER_EVENT_SCOPE(PartKit_HitReact_PreUpdate);
+
 	// Game thread. The one place this node may touch a UObject: read the hits the component
 	// recorded, turn each into plain numbers, and leave. Everything after this runs on a
 	// worker thread and sees nothing but those numbers.
@@ -101,6 +105,10 @@ void FAnimNode_PartHitReact::Update_AnyThread(const FAnimationUpdateContext& Con
 {
 	GetEvaluateGraphExposedInputs().Execute(Context);
 	Source.Update(Context);
+
+	// Opened after Source.Update so the nodes feeding this one are not counted here. With
+	// parallel animation update on, this should land on a worker thread lane, not the game thread.
+	TRACE_CPUPROFILER_EVENT_SCOPE(PartKit_HitReact_Springs);
 
 	// Written by PreUpdate on the game thread, which the engine completes before handing the
 	// update to a worker. Reading it here needs no lock.

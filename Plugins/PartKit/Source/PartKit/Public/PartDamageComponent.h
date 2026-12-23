@@ -10,6 +10,8 @@ class UMaterialInstanceDynamic;
 class UMaterialInterface;
 class USkeletalMeshComponent;
 
+namespace PartKit { struct FOwnerStats; }
+
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FOnPartDamaged, FName, PartName, float, Damage, float, RemainingHealth, FVector, HitLocation);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FOnPartBroken, FName, PartName, FName, RootBone, FVector, Location);
 
@@ -71,6 +73,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Parts|Hit Flash")
 	TObjectPtr<UMaterialInterface> HitFlashMaterial;
 
+	/**
+	 * Log how the mesh's vertices were divided between parts at BeginPlay: vertex count per
+	 * part, and which bones carry the weight inside each. The quickest way to tell whether a
+	 * surprising part boundary comes from the rig or from the plugin.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Parts|Debug")
+	bool bLogPartMap = false;
+
 	UPROPERTY(BlueprintAssignable, Category = "Parts")
 	FOnPartDamaged OnPartDamaged;
 
@@ -125,6 +135,8 @@ private:
 	void ApplyBreakVisuals(int32 PartIndex, const FVector& HitLocation, const FVector& HitDirection);
 	bool DetachPart(int32 PartIndex, const TArray<bool>& AlreadyGone, const FVector& HitDirection);
 
+	void BuildVertexOwners();
+	void LogPartMap(const PartKit::FOwnerStats& Stats) const;
 	void SetupHitFlash();
 	void FlashPart(int32 PartIndex);
 	void RecordReaction(int32 BoneIndex, const FVector& Location, const FVector& Direction, float Strength);
@@ -155,6 +167,14 @@ private:
 
 	/** Local only. Whether this machine has already made the part disappear. */
 	TArray<bool> BreakVisualsApplied;
+
+	/**
+	 * Per LOD, the part that owns each vertex - the one carrying the most total skin weight.
+	 * Computed once at BeginPlay and read by everything that needs to know where a part is on
+	 * the surface: the hit flash colours from it, Detach cuts from it. One table, so the two
+	 * can never disagree about where a part ends.
+	 */
+	TArray<TArray<int32>> VertexOwnerByLOD;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInstanceDynamic> HitFlashInstance;
